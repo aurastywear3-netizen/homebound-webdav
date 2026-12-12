@@ -307,6 +307,12 @@ module.exports = class HomeboundPlugin extends Plugin {
         this.nextHistoryCheck=0;
         this.requestAuto(true);
     }
+    async historyRead(current,action) {
+        // A snapshot or chunked preview uses shared sync state. Only the most
+        // recent selection should run once a sync or previous transfer finishes.
+        while (this.busy && current()) await this.whenIdle;
+        if (current()) return this.exclusive(action);
+    }
     openHistory() {
         if (this.historyModal || !this.state.current || this.state.pending) return;
         this.historyModal=new HistoryModal(this,this.state.current.id,this.app.workspace.getActiveFile()?.path);
@@ -324,11 +330,14 @@ module.exports = class HomeboundPlugin extends Plugin {
     async exclusive(action) {
         if (this.closed || this.busy) throw Error("请等当前操作完成后再试。");
         this.busy = true;
+        let release;
+        this.whenIdle=new Promise(resolve=>{release=resolve;});
         try {
             if (this.uploads.work) await this.uploads.work.catch(() => {});
             return await action();
         } finally {
             this.busy = false;
+            release();
             this.showTransfer(null);
             for (const path of this.uploads.files) this.uploads.candidates.add(path);
             this.scheduleCount();
@@ -582,7 +591,7 @@ module.exports = class HomeboundPlugin extends Plugin {
                 if (Date.now()>=this.nextHistoryCheck) {
                     try {
                         const policy=await historyTools.maintain(store,result.history,()=>!this.closed);
-                        this.nextHistoryCheck=Date.now()+(policy.pending.length ? 300000 : historyTools.day);
+                        this.nextHistoryCheck=Date.now()+(policy.pending.length ? 5*60000 : 15*60000);
                         this.historyError="";
                     } catch (error) {
                         this.nextHistoryCheck=Date.now()+300000;

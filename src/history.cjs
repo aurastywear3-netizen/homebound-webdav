@@ -3,6 +3,7 @@
 const {headsByPath,sha,safePath} = require("./core.cjs");
 const {validParts,blockSize,chunkName} = require("./transfer.cjs");
 const day = 86400000;
+const hour = day/24;
 const periods = [30,60,90,180,0]; // Zero means forever.
 const validTime = time => Number.isSafeInteger(time) && time>0;
 
@@ -40,17 +41,51 @@ async function loadDates(store,history,policy) {
     });
 }
 
+// Fixed UTC boundaries keep devices in different time zones from pruning
+// different representatives. Weeks start on Monday, months follow the calendar.
+function bucket(time,now) {
+    const age=now-time;
+    if (age<hour) return null;
+    if (age<day) return "q"+Math.floor(time/(hour/4));
+    if (age<7*day) return "h"+Math.floor(time/hour);
+    if (age<30*day) return "d"+Math.floor(time/day);
+    if (age<90*day) return "w"+Math.floor((time+3*day)/(7*day));
+    const date=new Date(time);
+    return "m"+(date.getUTCFullYear()*12+date.getUTCMonth());
+}
+
 function revisionIndex(history,policy,now=Date.now()) {
     const heads=headsByPath(history), superseded=new Map(), conflicts=new Set();
+    const recovery=new Set();
     for (const [path,revs] of heads) if (new Set(revs.map(r=>r.hash)).size>1) conflicts.add(path);
     const date=r=>validTime(r.time) ? r.time : policy.dates[r.id];
     for (const r of history.values()) for (const id of r.parents) {
         // An old current file remains recoverable for a full interval after replacement.
         superseded.set(id,Math.max(superseded.get(id)||0,date(r)||Infinity));
+        // Keep the contents immediately before a deletion and both sides of a merge.
+        if (r.hash===null || r.parents.length>1) recovery.add(id);
     }
     const expired=new Set(policy.expired);
-    const due=r=>!!policy.days && !conflicts.has(r.path) && superseded.has(r.id) &&
-        superseded.get(r.id)<=now-policy.days*day;
+    const redundant=new Set();
+    const pastLimit=time=>!!policy.days && time<=now-policy.days*day;
+    // The period is an upper bound. Even unlimited history uses the same tiers.
+    const latest=new Map();
+    for (const [id,time] of superseded) {
+        const r=history.get(id);
+        if (expired.has(id) || conflicts.has(r.path) || r.hash===null || pastLimit(time)) continue;
+        const slot=bucket(time,now);
+        if (slot===null) continue;
+        const key=slot+"/"+r.path, prev=latest.get(key);
+        // WebDAV listings are unordered. Break equal replacement times by
+        // creation time, then immutable ID, so retries make the same choice.
+        if (!prev || time>prev.time || (time===prev.time &&
+            (date(r)>date(prev.rev) || (date(r)===date(prev.rev) && id>prev.rev.id)))) {
+            if (prev) redundant.add(prev.rev.id);
+            latest.set(key,{time,rev:r});
+        } else redundant.add(id);
+    }
+    const due=r=>!conflicts.has(r.path) && superseded.has(r.id) &&
+        (pastLimit(superseded.get(r.id)) || (redundant.has(r.id) && !recovery.has(r.id)));
     const available=r=>!superseded.has(r.id) || (!expired.has(r.id) && !due(r));
     return {heads,superseded,conflicts,expired,date,due,available};
 }
@@ -63,11 +98,15 @@ async function snapshot(store,cache) {
 
 async function maintain(store,history,active=()=>true) {
     const original=await loadDates(store,history,await store.readHistoryPolicy());
-    const index=revisionIndex(history,original);
+    let index=revisionIndex(history,original);
     if (!original.pending.length && ![...history.values()].some(r=>!index.expired.has(r.id) && index.due(r))) return original;
+    // A peer could have published a conflicting branch during a long sync.
+    // Recheck the commit list before deciding or resuming destructive work.
+    history=await store.history(history,undefined,{active});
     const policy=await updatePolicy(store,current=>{
-        const ix=revisionIndex(history,current);
-        const added=[...history.values()].filter(r=>!ix.expired.has(r.id) && ix.due(r));
+        if (!active()) throw Error("历史清理已暂停。");
+        index=revisionIndex(history,current);
+        const added=[...history.values()].filter(r=>!index.expired.has(r.id) && index.due(r));
         for (const r of added) {
             current.expired.push(r.id);
             if (r.hash!==null) current.pending.push(r.id);

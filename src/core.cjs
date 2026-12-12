@@ -209,7 +209,8 @@ class Store {
                 !value.pending.every(id=>idPattern.test(id)) || !value.dates || typeof value.dates!=="object" ||
                 !Object.entries(value.dates).every(([id,t])=>idPattern.test(id) && Number.isSafeInteger(t) && t>0))
                 throw Error("历史保留设置损坏，已停止处理历史版本。");
-            return {...value,generation};
+            const {days,expired,pending,dates}=value;
+            return {days,expired,pending,dates,generation};
         }
         throw Error("历史设置读取期间已变化，请重试。");
     }

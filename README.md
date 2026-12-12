@@ -1,4 +1,4 @@
-# Homebound WebDAV 0.3.12
+# Homebound WebDAV 0.3.13
 
 Homebound WebDAV syncs encrypted notes and attachments between your Obsidian devices using an HTTPS WebDAV server you control. Each vault has its own folder and encryption key.
 
@@ -28,9 +28,13 @@ When a conflict needs a decision, Homebound saves the versions in the plugin’s
 
 ## Version history
 
-Open **View version history** in settings or the command palette. Select a synced file (including a recently deleted one) and a version, then **Compare changes → Restore this version**. Text has a line diff; attachments have sizes and SHA-256 digests. Restoration publishes a new revision and syncs it to other devices. Sync outstanding edits and resolve conflicts before restoring.
+Open **View version history** in settings or the command palette. The selected version is compared with the local file immediately. Change files or versions to update the preview. **−** marks local lines and **+** marks lines in the selected version. Binary files show sizes and SHA-256 digests. **Refresh** keeps your selection if available. **Restore this version** publishes a new revision and syncs it to your other devices. You can also recover a deleted file. Sync outstanding edits and resolve conflicts before restoring.
 
-The default retention is **30 days**. Choose 30, 60, 90, 180 days or **Forever** per vault. The clock starts when a newer revision replaces a version. The current version and outstanding conflicts are protected. While a client is active, it periodically removes expired encrypted bodies and attachment blocks; the sync graph and deletion markers stay available for offline devices. Increasing retention cannot bring back a body already removed.
+**Keep version history** defaults to **30 days**. Choose 30, 60, 90, 180 days or **Forever** per vault. The clock starts when a newer revision replaces a version.
+
+**Automatic tiering applies to all existing and future versions.** Within the retention period, keep everything for the first hour, then the last version replaced per 15 minutes until 24 hours, per hour until 7 days, per day until 30 days, per week until 90 days and per calendar month thereafter. Intervals use UTC and weeks start on Monday. **Forever** removes the age limit. Tiering still applies.
+
+The current version and files with unresolved conflicts are protected. Tiering also keeps the versions preceding deletion or a merge within the retention period. After successful syncs, clients permanently remove redundant encrypted content and attachment blocks in batches. Extending the retention period cannot undo cleanup. The revision graph and deletion markers remain. If an offline device needs a removed merge base, both edits are preserved for manual review. Back up your WebDAV folder before upgrading if you want to preserve every older version.
 
 ## 创建与加入
 
@@ -53,11 +57,24 @@ The default retention is **30 days**. Choose 30, 60, 90, 180 days or **Forever**
 
 ## 历史版本与恢复
 
-在插件设置或命令面板选择 **查看历史版本**，选中文件和版本，点 **比较差异 → 恢复此版本**。文本可以逐行查看增删，二进制附件可比较大小和 SHA-256。已删除的文件也可以从设置中找回。恢复会作为一次新修改同步到其他设备，恢复前的内容仍可在保留期内查看。若有尚未同步的改动或冲突，请先处理再恢复。
+在插件设置或命令面板选择 **查看历史版本**。打开窗口、切换文件或选择版本时，插件会自动与本地文件比较。**−** 表示本地行，**+** 表示所选版本行。二进制附件显示大小和 SHA-256。点 **刷新** 会尽量保留当前选择。点 **恢复此版本** 会生成一个新版本并同步到其他设备，也可以找回已删除的文件。恢复前请先同步本地改动并处理冲突。
 
-每个库默认保留 **30 天**，可选 **30、60、90、180 天或永久保存**，所有设备共用同一设置。历史版本从被新版本替换时开始计时。只要仍是当前版本，即使多年未改也会保留。存在待处理冲突的文件会暂缓清理。期限更改存入加密的 WebDAV 设置；缩短后，超期版本会从列表隐藏，客户端在成功同步时分批清理旧正文和附件分块。已清除的正文无法通过延长期限找回。已解决冲突的本机副本仍由「高级设置 → 本机冲突副本 → 清理历史副本」管理。
+**历史版本保留期限** 默认 **30 天**，可选 **30、60、90、180 天或永久保存**。计时从版本被替换时开始。同一库的所有设备共用加密设置。
 
-升级后，已有修订优先采用 WebDAV 的提交目录时间；服务器缺少日期时，从新版首次读取该修订起记录时间。修订关系和删除标记会保留，使离线设备能核对旧检查点。建议各端升级至 0.3.5；若长期离线后共同底稿已经过期，两端各自的修改会进入冲突比较，由用户选择版本。
+**已有和新增的历史版本都会自动分级保留。** 原期限优先，选择「永久保存」只取消到期限制，仍按下表分级。
+
+| 版本被替换后经过的时间 | 每个文件保留的版本 |
+| --- | --- |
+| 不满 1 小时 | 全部 |
+| 满 1 小时至不满 24 小时 | 每 15 分钟一份 |
+| 满 1 天至不满 7 天 | 每小时一份 |
+| 满 7 天至不满 30 天 | 每天一份 |
+| 满 30 天至不满 90 天 | 每周一份 |
+| 满 90 天 | 每个自然月一份 |
+
+各设备按 UTC 划分时间段，每周从周一开始，每段保留最后被替换的版本。当前版本和存在待处理冲突的文件受保护。保留期内还会保留删除前的正文及合并前的各分支。缺少时间戳的旧修订优先采用 WebDAV 提交目录时间，无法读取时采用首次发现时间。
+
+**清理不可撤销。** 客户端在成功同步后分批清理 WebDAV 上的多余正文和附件分块。延长保留期限无法找回已清理的版本。修订关系和删除标记会保留。若离线设备重新上线时需要已清除的共同底稿，两端修改会保留并进入冲突处理。如需保存全部旧版本，请在升级前独立备份 WebDAV 目录。
 
 ## 数据与同步范围
 

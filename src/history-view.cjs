@@ -17,7 +17,7 @@ class HistoryModal extends Modal {
     }
     onOpen() {
         this.setTitle(tr("View version history","查看历史版本"));
-        this.load();
+        return this.load();
     }
     async load() {
         const seq=++this.generation, el=this.contentEl;
@@ -26,10 +26,11 @@ class HistoryModal extends Modal {
         try {
             const p=this.plugin;
             const local=p.local();
-            const data=await p.exclusive(async()=>{
-                const data=await snapshot(await p.historyStore(this.vaultId),p.cache);
+            const data=await p.historyRead(()=>seq===this.generation,async()=>{
+                const store=await p.historyStore(this.vaultId);
+                const data=await snapshot(store,p.cache);
                 await local.prepareCopies([this.path].filter(Boolean),data.history);
-                return data;
+                return {...data,store};
             });
             if (seq!==this.generation) return;
             this.data=data;
@@ -43,11 +44,11 @@ class HistoryModal extends Modal {
             const files=new Setting(el).setClass("homebound-history-picker").setName(tr("File","文件"));
             files.addDropdown(d=>{
                 for (const path of this.paths) d.addOption(path,path);
-                d.setValue(this.path).onChange(path=>{this.path=path;this.showVersions();});
+                d.setValue(this.path).onChange(path=>{this.path=path;return this.showVersions();});
             });
             files.addButton(b=>b.setButtonText(tr("Refresh","刷新")).onClick(()=>this.load()));
             this.versions=el.createDiv();
-            this.showVersions();
+            return this.showVersions();
         } catch (error) {
             if (seq!==this.generation) return;
             el.empty(); el.createEl("p",{text:error.message});
@@ -55,7 +56,6 @@ class HistoryModal extends Modal {
         }
     }
     showVersions() {
-        this.generation++;
         const {index,history}=this.data, path=this.path, el=this.versions;
         el.empty();
         const heads=new Set(headIds(index.heads.get(path)));
@@ -63,33 +63,37 @@ class HistoryModal extends Modal {
         revisions.sort((a,b)=>Number(heads.has(b.id))-Number(heads.has(a.id)) ||
             index.date(b)-index.date(a) || b.id.localeCompare(a.id));
         const controls=new Setting(el).setClass("homebound-history-picker").setName(tr("Version","版本"));
-        let selected=revisions[0];
+        const selected=revisions.find(r=>r.id===this.selectedId) || revisions[0];
         controls.addDropdown(d=>{
             for (const r of revisions) {
                 const when=new Date(index.date(r)).toLocaleString();
                 const tag=heads.has(r.id) ? tr("Current · ","当前 · ") : "";
                 d.addOption(r.id,tag+when+" · "+(r.hash===null ? tr("Deleted · ","已删除 · ") : "")+r.id.slice(0,8));
             }
-            d.setValue(selected.id).onChange(id=>{
-                selected=history.get(id); this.generation++; this.details.empty();
-            });
+            d.setValue(selected.id).onChange(id=>this.compare(history.get(id)));
         });
-        controls.addButton(b=>b.setButtonText(tr("Compare changes","比较差异")).onClick(()=>this.compare(selected)));
-        this.details=el.createDiv();
+        this.details=el.createDiv({attr:{"aria-live":"polite"}});
+        return this.compare(selected);
     }
     async compare(rev) {
         const p=this.plugin, seq=++this.generation, el=this.details;
+        const current=()=>seq===this.generation;
+        this.selectedId=rev.id;
         el.empty(); el.createEl("p",{text:tr("Loading comparison…","正在读取差异…")});
         try {
-            const {bytes,old,localHash}=await p.exclusive(async()=>{
-                const store=await p.historyStore(this.vaultId), bytes=await p.local().read(rev.path);
-                const largeBinary=rev.parts && !/\.(md|txt|canvas|json|csv|tsv|yaml|yml|xml|html|css|js|ts|tex|log)$/i.test(rev.path);
-                const old=rev.hash===null || largeBinary ? null : await store.readBody(rev);
-                return {bytes,old,localHash:await digest(bytes)};
-            });
-            if (seq!==this.generation) return;
+            const {store,index}=this.data;
+            const bytes=await p.local().read(rev.path), localHash=await digest(bytes);
+            if (!current()) return;
+            // Plain immutable bodies can be read independently. Chunked reads
+            // share transfer progress and persistent download state with sync.
+            const largeBinary=rev.parts && !/\.(md|txt|canvas|json|csv|tsv|yaml|yml|xml|html|css|js|ts|tex|log)$/i.test(rev.path);
+            let old=null;
+            if (rev.hash!==localHash && rev.hash!==null && !largeBinary) {
+                old=rev.parts ? await p.historyRead(current,()=>store.readBody(rev)) : await store.readBody(rev);
+            }
+            if (!current()) return;
             el.empty();
-            const heads=this.data.index.heads.get(rev.path);
+            const heads=index.heads.get(rev.path);
             const preview={path:rev.path,revisionId:rev.id,localHash,headIds:headIds(heads)};
             if (localHash===rev.hash) {
                 el.createEl("p",{text:tr("This version matches the local file.","此版本与本地文件相同。")}); return;
@@ -110,7 +114,7 @@ class HistoryModal extends Modal {
                         (hash===null ? tr("Deleted","已删除") : size+tr(" bytes · SHA-256 "," 字节 · SHA-256 ")+hash)});
                 }
             }
-            if (this.data.index.conflicts.has(rev.path) || heads[0].hash!==localHash) {
+            if (index.conflicts.has(rev.path) || heads[0].hash!==localHash) {
                 el.createEl("p",{text:tr("Sync local changes and resolve any conflict before restoring.","请先同步本地改动并处理冲突，再恢复历史版本。")}); return;
             }
             const message=el.createDiv({attr:{role:"status"}});
@@ -125,11 +129,14 @@ class HistoryModal extends Modal {
                 }
             }));
         } catch (error) {
-            if (seq===this.generation) { el.empty(); el.createEl("p",{text:error.message}); }
+            if (!current()) return;
+            el.empty(); el.createEl("p",{text:error.message});
+            new Setting(el).addButton(b=>b.setButtonText(tr("Retry","重试")).onClick(()=>this.compare(rev)));
         }
     }
     onClose() {
         this.generation++;
+        this.data=null;
         this.contentEl.empty();
         if (this.plugin.historyModal===this) this.plugin.historyModal=null;
     }

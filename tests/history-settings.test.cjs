@@ -6,7 +6,7 @@ const {createRequire} = require("node:module");
 function loadTab(Setting, Modal = class {}) {
     const source=require.resolve("../src/settings.cjs");
     const localRequire=createRequire(source), settings={exports:{}};
-    const obsidian={PluginSettingTab:class {}, Modal, Setting, getLanguage:()=>"en"};
+    const obsidian={PluginSettingTab:class {}, Modal, Setting, Notice:class {}, getLanguage:()=>"en"};
     new Function("module","require",fs.readFileSync(source,"utf8"))(settings,
         name=>name==="obsidian" ? obsidian : localRequire(name));
     return settings.exports.HomeboundSettings;
@@ -149,35 +149,55 @@ test("confirming creation reveals live file and block progress, including after 
     assert.equal(tab.pendingActions.hidden,false);
 });
 
-test("an open retention dropdown refreshes in place and ignores responses superseded by an edit or a closed tab", async () => {
+function retentionTab() {
     const selectEl = {ownerDocument:{visibilityState:"visible"}, isConnected:true,
         setAttribute(){}, getClientRects:()=>[{}], options:[{remove(){}}]};
     const dropdown = {
         value:"", selectEl,
-        addOption(){return this;}, setDisabled(){return this;},
+        addOption(){return this;}, setDisabled(v){this.disabled=v;return this;},
         setValue(value){this.value=value;return this;}, getValue(){return this.value;},
         onChange(fn){this.change=fn;return this;}
     };
+    const labels=[],descriptions=[];
     class Setting {
         constructor(){this.descEl={};}
-        setName(){return this;}
-        setDesc(text){this.descEl.textContent=text;return this;}
-        addButton(){return this;}
+        setName(name){labels.push(name);return this;}
+        setDesc(text){this.descEl.textContent=text;descriptions.push(text);return this;}
         addDropdown(create){create(dropdown);return this;}
+        addToggle(){assert.fail("Tiering must not have a toggle");}
     }
     const reads=[], writes=[];
-    let snapshot={generation:1,days:30};
-    const store={readHistoryPolicy:async generation=>{reads.push(generation);return snapshot;}};
+    const store={snapshot:{generation:1,days:30},readHistoryPolicy:async generation=>{reads.push(generation);return store.snapshot;}};
     const plugin={state:{current:{id:"vault"}},historyStore:async()=>store,
         setHistoryPeriod:async(id,days)=>writes.push([id,days])};
     const HomeboundSettings=loadTab(Setting);
     const tab=new HomeboundSettings({},plugin);
     tab.showHistory({createEl:()=>({addEventListener(){}})},"vault");
+    return {tab,plugin,store,dropdown,selectEl,reads,writes,labels,descriptions};
+}
+
+test("only the period can be changed, and unsuccessful period saves roll back",async()=>{
+    const {plugin,dropdown,writes,labels,descriptions}=retentionTab();
+    assert.equal(dropdown.disabled,true);
+    await new Promise(setImmediate);
+    assert.deepEqual(labels,["Keep version history"]);
+    assert.match(descriptions[0],/automatically.*Forever/);
+    assert.equal(dropdown.disabled,false);
+    assert.deepEqual(writes,[]);
+    plugin.setHistoryPeriod=async()=>{throw Error("offline");};
+    dropdown.setValue("0");
+    await dropdown.change("0");
+    assert.equal(dropdown.disabled,false);
+    assert.equal(dropdown.value,"30");
+});
+
+test("an open retention dropdown refreshes in place and ignores responses superseded by an edit or a closed tab", async () => {
+    const {tab,dropdown,selectEl,store,reads,writes}=retentionTab();
     await new Promise(setImmediate);
     assert.equal(dropdown.value,"30");
 
     let finish;
-    snapshot=new Promise(resolve=>{finish=resolve;});
+    store.snapshot=new Promise(resolve=>{finish=resolve;});
     const inflight=tab.refreshHistoryPeriod();
     await tab.refreshHistoryPeriod();
     assert.deepEqual(reads,[undefined,1]);
@@ -187,7 +207,7 @@ test("an open retention dropdown refreshes in place and ignores responses supers
     await inflight;
     assert.equal(dropdown.value,"90");
 
-    snapshot={generation:4,days:180};
+    store.snapshot={generation:4,days:180};
     selectEl.ownerDocument.visibilityState="hidden";
     await tab.refreshHistoryPeriod();
     assert.equal(reads.length,2);
@@ -197,7 +217,7 @@ test("an open retention dropdown refreshes in place and ignores responses supers
     assert.equal(dropdown.value,"180");
     assert.deepEqual(writes,[["vault",90]]);
 
-    snapshot=new Promise(resolve=>{finish=resolve;});
+    store.snapshot=new Promise(resolve=>{finish=resolve;});
     const closing=tab.refreshHistoryPeriod();
     tab.hide();
     finish({generation:5,days:30});

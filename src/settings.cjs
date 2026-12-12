@@ -245,8 +245,8 @@ class HomeboundSettings extends PluginSettingTab {
     showHistory(el,id) {
         const p=this.plugin;
         actionButton(el,tr("View version history","查看历史版本"),()=>p.openHistory(),"homebound-nav");
-        const description=tr("Shared by all devices in this vault. The period starts when a version is replaced.",
-            "同一库的所有设备共用此设置，旧版本从被替换时开始计时。");
+        const description=tr("Shared across devices. Homebound keeps all versions for one hour after replacement, then automatically keeps fewer as they age. This also applies to Forever.",
+            "同一库的设备共用此期限。版本被替换后的 1 小时内全部保留，之后自动分级清理。选择「永久保存」也会分级。");
         const label=tr("Keep version history","历史版本保留期限");
         const setting=new Setting(el).setName(label).setDesc(description);
         setting.addDropdown(d=>{

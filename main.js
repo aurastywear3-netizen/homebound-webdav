@@ -770,7 +770,8 @@ var require_core = __commonJS({
           const value = parseBytes(await unseal(this.key, this.id + "/history-policy/" + generation, packet));
           if (![30, 60, 90, 180, 0].includes(value.days) || !Array.isArray(value.expired) || !value.expired.every((id) => idPattern.test(id)) || !Array.isArray(value.pending) || !value.pending.every((id) => idPattern.test(id)) || !value.dates || typeof value.dates !== "object" || !Object.entries(value.dates).every(([id, t]) => idPattern.test(id) && Number.isSafeInteger(t) && t > 0))
             throw Error("\u5386\u53F2\u4FDD\u7559\u8BBE\u7F6E\u635F\u574F\uFF0C\u5DF2\u505C\u6B62\u5904\u7406\u5386\u53F2\u7248\u672C\u3002");
-          return { ...value, generation };
+          const { days, expired, pending, dates } = value;
+          return { days, expired, pending, dates, generation };
         }
         throw Error("\u5386\u53F2\u8BBE\u7F6E\u8BFB\u53D6\u671F\u95F4\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u8BD5\u3002");
       }
@@ -14034,6 +14035,7 @@ var require_history = __commonJS({
     var { headsByPath, sha, safePath } = require_core();
     var { validParts, blockSize, chunkName } = require_transfer();
     var day = 864e5;
+    var hour = day / 24;
     var periods = [30, 60, 90, 180, 0];
     var validTime = (time) => Number.isSafeInteger(time) && time > 0;
     async function updatePolicy(store, change) {
@@ -14066,15 +14068,41 @@ var require_history = __commonJS({
         return changed;
       });
     }
+    function bucket(time, now) {
+      const age = now - time;
+      if (age < hour) return null;
+      if (age < day) return "q" + Math.floor(time / (hour / 4));
+      if (age < 7 * day) return "h" + Math.floor(time / hour);
+      if (age < 30 * day) return "d" + Math.floor(time / day);
+      if (age < 90 * day) return "w" + Math.floor((time + 3 * day) / (7 * day));
+      const date = new Date(time);
+      return "m" + (date.getUTCFullYear() * 12 + date.getUTCMonth());
+    }
     function revisionIndex(history, policy, now = Date.now()) {
       const heads = headsByPath(history), superseded = /* @__PURE__ */ new Map(), conflicts = /* @__PURE__ */ new Set();
+      const recovery = /* @__PURE__ */ new Set();
       for (const [path, revs] of heads) if (new Set(revs.map((r) => r.hash)).size > 1) conflicts.add(path);
       const date = (r) => validTime(r.time) ? r.time : policy.dates[r.id];
       for (const r of history.values()) for (const id of r.parents) {
         superseded.set(id, Math.max(superseded.get(id) || 0, date(r) || Infinity));
+        if (r.hash === null || r.parents.length > 1) recovery.add(id);
       }
       const expired = new Set(policy.expired);
-      const due = (r) => !!policy.days && !conflicts.has(r.path) && superseded.has(r.id) && superseded.get(r.id) <= now - policy.days * day;
+      const redundant = /* @__PURE__ */ new Set();
+      const pastLimit = (time) => !!policy.days && time <= now - policy.days * day;
+      const latest = /* @__PURE__ */ new Map();
+      for (const [id, time] of superseded) {
+        const r = history.get(id);
+        if (expired.has(id) || conflicts.has(r.path) || r.hash === null || pastLimit(time)) continue;
+        const slot = bucket(time, now);
+        if (slot === null) continue;
+        const key = slot + "/" + r.path, prev = latest.get(key);
+        if (!prev || time > prev.time || time === prev.time && (date(r) > date(prev.rev) || date(r) === date(prev.rev) && id > prev.rev.id)) {
+          if (prev) redundant.add(prev.rev.id);
+          latest.set(key, { time, rev: r });
+        } else redundant.add(id);
+      }
+      const due = (r) => !conflicts.has(r.path) && superseded.has(r.id) && (pastLimit(superseded.get(r.id)) || redundant.has(r.id) && !recovery.has(r.id));
       const available = (r) => !superseded.has(r.id) || !expired.has(r.id) && !due(r);
       return { heads, superseded, conflicts, expired, date, due, available };
     }
@@ -14085,11 +14113,13 @@ var require_history = __commonJS({
     }
     async function maintain(store, history, active = () => true) {
       const original = await loadDates(store, history, await store.readHistoryPolicy());
-      const index = revisionIndex(history, original);
+      let index = revisionIndex(history, original);
       if (!original.pending.length && ![...history.values()].some((r) => !index.expired.has(r.id) && index.due(r))) return original;
+      history = await store.history(history, void 0, { active });
       const policy = await updatePolicy(store, (current) => {
-        const ix = revisionIndex(history, current);
-        const added = [...history.values()].filter((r) => !ix.expired.has(r.id) && ix.due(r));
+        if (!active()) throw Error("\u5386\u53F2\u6E05\u7406\u5DF2\u6682\u505C\u3002");
+        index = revisionIndex(history, current);
+        const added = [...history.values()].filter((r) => !index.expired.has(r.id) && index.due(r));
         for (const r of added) {
           current.expired.push(r.id);
           if (r.hash !== null) current.pending.push(r.id);
@@ -14461,8 +14491,8 @@ var require_settings = __commonJS({
         const p = this.plugin;
         actionButton(el, tr2("View version history", "\u67E5\u770B\u5386\u53F2\u7248\u672C"), () => p.openHistory(), "homebound-nav");
         const description = tr2(
-          "Shared by all devices in this vault. The period starts when a version is replaced.",
-          "\u540C\u4E00\u5E93\u7684\u6240\u6709\u8BBE\u5907\u5171\u7528\u6B64\u8BBE\u7F6E\uFF0C\u65E7\u7248\u672C\u4ECE\u88AB\u66FF\u6362\u65F6\u5F00\u59CB\u8BA1\u65F6\u3002"
+          "Shared across devices. Homebound keeps all versions for one hour after replacement, then automatically keeps fewer as they age. This also applies to Forever.",
+          "\u540C\u4E00\u5E93\u7684\u8BBE\u5907\u5171\u7528\u6B64\u671F\u9650\u3002\u7248\u672C\u88AB\u66FF\u6362\u540E\u7684 1 \u5C0F\u65F6\u5185\u5168\u90E8\u4FDD\u7559\uFF0C\u4E4B\u540E\u81EA\u52A8\u5206\u7EA7\u6E05\u7406\u3002\u9009\u62E9\u300C\u6C38\u4E45\u4FDD\u5B58\u300D\u4E5F\u4F1A\u5206\u7EA7\u3002"
         );
         const label = tr2("Keep version history", "\u5386\u53F2\u7248\u672C\u4FDD\u7559\u671F\u9650");
         const setting = new Setting(el).setName(label).setDesc(description);
@@ -14821,7 +14851,7 @@ var require_history_view = __commonJS({
       }
       onOpen() {
         this.setTitle(tr2("View version history", "\u67E5\u770B\u5386\u53F2\u7248\u672C"));
-        this.load();
+        return this.load();
       }
       async load() {
         const seq = ++this.generation, el = this.contentEl;
@@ -14830,10 +14860,11 @@ var require_history_view = __commonJS({
         try {
           const p = this.plugin;
           const local = p.local();
-          const data = await p.exclusive(async () => {
-            const data2 = await snapshot(await p.historyStore(this.vaultId), p.cache);
+          const data = await p.historyRead(() => seq === this.generation, async () => {
+            const store = await p.historyStore(this.vaultId);
+            const data2 = await snapshot(store, p.cache);
             await local.prepareCopies([this.path].filter(Boolean), data2.history);
-            return data2;
+            return { ...data2, store };
           });
           if (seq !== this.generation) return;
           this.data = data;
@@ -14852,12 +14883,12 @@ var require_history_view = __commonJS({
             for (const path of this.paths) d.addOption(path, path);
             d.setValue(this.path).onChange((path) => {
               this.path = path;
-              this.showVersions();
+              return this.showVersions();
             });
           });
           files.addButton((b) => b.setButtonText(tr2("Refresh", "\u5237\u65B0")).onClick(() => this.load()));
           this.versions = el.createDiv();
-          this.showVersions();
+          return this.showVersions();
         } catch (error) {
           if (seq !== this.generation) return;
           el.empty();
@@ -14866,43 +14897,42 @@ var require_history_view = __commonJS({
         }
       }
       showVersions() {
-        this.generation++;
         const { index, history } = this.data, path = this.path, el = this.versions;
         el.empty();
         const heads = new Set(headIds(index.heads.get(path)));
         const revisions = [...history.values()].filter((rev) => rev.path === path && index.available(rev));
         revisions.sort((a, b) => Number(heads.has(b.id)) - Number(heads.has(a.id)) || index.date(b) - index.date(a) || b.id.localeCompare(a.id));
         const controls = new Setting(el).setClass("homebound-history-picker").setName(tr2("Version", "\u7248\u672C"));
-        let selected = revisions[0];
+        const selected = revisions.find((r) => r.id === this.selectedId) || revisions[0];
         controls.addDropdown((d) => {
           for (const r of revisions) {
             const when = new Date(index.date(r)).toLocaleString();
             const tag = heads.has(r.id) ? tr2("Current \xB7 ", "\u5F53\u524D \xB7 ") : "";
             d.addOption(r.id, tag + when + " \xB7 " + (r.hash === null ? tr2("Deleted \xB7 ", "\u5DF2\u5220\u9664 \xB7 ") : "") + r.id.slice(0, 8));
           }
-          d.setValue(selected.id).onChange((id) => {
-            selected = history.get(id);
-            this.generation++;
-            this.details.empty();
-          });
+          d.setValue(selected.id).onChange((id) => this.compare(history.get(id)));
         });
-        controls.addButton((b) => b.setButtonText(tr2("Compare changes", "\u6BD4\u8F83\u5DEE\u5F02")).onClick(() => this.compare(selected)));
-        this.details = el.createDiv();
+        this.details = el.createDiv({ attr: { "aria-live": "polite" } });
+        return this.compare(selected);
       }
       async compare(rev) {
         const p = this.plugin, seq = ++this.generation, el = this.details;
+        const current = () => seq === this.generation;
+        this.selectedId = rev.id;
         el.empty();
         el.createEl("p", { text: tr2("Loading comparison\u2026", "\u6B63\u5728\u8BFB\u53D6\u5DEE\u5F02\u2026") });
         try {
-          const { bytes, old, localHash } = await p.exclusive(async () => {
-            const store = await p.historyStore(this.vaultId), bytes2 = await p.local().read(rev.path);
-            const largeBinary = rev.parts && !/\.(md|txt|canvas|json|csv|tsv|yaml|yml|xml|html|css|js|ts|tex|log)$/i.test(rev.path);
-            const old2 = rev.hash === null || largeBinary ? null : await store.readBody(rev);
-            return { bytes: bytes2, old: old2, localHash: await digest(bytes2) };
-          });
-          if (seq !== this.generation) return;
+          const { store, index } = this.data;
+          const bytes = await p.local().read(rev.path), localHash = await digest(bytes);
+          if (!current()) return;
+          const largeBinary = rev.parts && !/\.(md|txt|canvas|json|csv|tsv|yaml|yml|xml|html|css|js|ts|tex|log)$/i.test(rev.path);
+          let old = null;
+          if (rev.hash !== localHash && rev.hash !== null && !largeBinary) {
+            old = rev.parts ? await p.historyRead(current, () => store.readBody(rev)) : await store.readBody(rev);
+          }
+          if (!current()) return;
           el.empty();
-          const heads = this.data.index.heads.get(rev.path);
+          const heads = index.heads.get(rev.path);
           const preview = { path: rev.path, revisionId: rev.id, localHash, headIds: headIds(heads) };
           if (localHash === rev.hash) {
             el.createEl("p", { text: tr2("This version matches the local file.", "\u6B64\u7248\u672C\u4E0E\u672C\u5730\u6587\u4EF6\u76F8\u540C\u3002") });
@@ -14924,7 +14954,7 @@ var require_history_view = __commonJS({
               el.createEl("p", { cls: "homebound-version", text: label + " \xB7 " + (hash === null ? tr2("Deleted", "\u5DF2\u5220\u9664") : size + tr2(" bytes \xB7 SHA-256 ", " \u5B57\u8282 \xB7 SHA-256 ") + hash) });
             }
           }
-          if (this.data.index.conflicts.has(rev.path) || heads[0].hash !== localHash) {
+          if (index.conflicts.has(rev.path) || heads[0].hash !== localHash) {
             el.createEl("p", { text: tr2("Sync local changes and resolve any conflict before restoring.", "\u8BF7\u5148\u540C\u6B65\u672C\u5730\u6539\u52A8\u5E76\u5904\u7406\u51B2\u7A81\uFF0C\u518D\u6062\u590D\u5386\u53F2\u7248\u672C\u3002") });
             return;
           }
@@ -14943,14 +14973,15 @@ var require_history_view = __commonJS({
             }
           }));
         } catch (error) {
-          if (seq === this.generation) {
-            el.empty();
-            el.createEl("p", { text: error.message });
-          }
+          if (!current()) return;
+          el.empty();
+          el.createEl("p", { text: error.message });
+          new Setting(el).addButton((b) => b.setButtonText(tr2("Retry", "\u91CD\u8BD5")).onClick(() => this.compare(rev)));
         }
       }
       onClose() {
         this.generation++;
+        this.data = null;
         this.contentEl.empty();
         if (this.plugin.historyModal === this) this.plugin.historyModal = null;
       }
@@ -15291,6 +15322,10 @@ module.exports = class HomeboundPlugin extends Plugin {
     this.nextHistoryCheck = 0;
     this.requestAuto(true);
   }
+  async historyRead(current, action) {
+    while (this.busy && current()) await this.whenIdle;
+    if (current()) return this.exclusive(action);
+  }
   openHistory() {
     if (this.historyModal || !this.state.current || this.state.pending) return;
     this.historyModal = new HistoryModal(this, this.state.current.id, this.app.workspace.getActiveFile()?.path);
@@ -15314,12 +15349,17 @@ module.exports = class HomeboundPlugin extends Plugin {
   async exclusive(action) {
     if (this.closed || this.busy) throw Error("\u8BF7\u7B49\u5F53\u524D\u64CD\u4F5C\u5B8C\u6210\u540E\u518D\u8BD5\u3002");
     this.busy = true;
+    let release;
+    this.whenIdle = new Promise((resolve) => {
+      release = resolve;
+    });
     try {
       if (this.uploads.work) await this.uploads.work.catch(() => {
       });
       return await action();
     } finally {
       this.busy = false;
+      release();
       this.showTransfer(null);
       for (const path of this.uploads.files) this.uploads.candidates.add(path);
       this.scheduleCount();
@@ -15573,7 +15613,7 @@ module.exports = class HomeboundPlugin extends Plugin {
         if (Date.now() >= this.nextHistoryCheck) {
           try {
             const policy = await historyTools.maintain(store, result2.history, () => !this.closed);
-            this.nextHistoryCheck = Date.now() + (policy.pending.length ? 3e5 : historyTools.day);
+            this.nextHistoryCheck = Date.now() + (policy.pending.length ? 5 * 6e4 : 15 * 6e4);
             this.historyError = "";
           } catch (error) {
             this.nextHistoryCheck = Date.now() + 3e5;
